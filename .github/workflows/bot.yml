@@ -1,0 +1,46 @@
+name: Run Telegram Bot
+
+on:
+  schedule:
+    # Каждые 5 часов 50 минут запускаем новый job (на всякий случай с запасом).
+    # GitHub cron работает с интервалом минимум раз в 5 минут и не гарантирует точность,
+    # поэтому ставим простой интервал каждые 5 часов.
+    - cron: '0 */5 * * *'
+  workflow_dispatch:  # Позволяет запустить вручную через UI
+  push:
+    branches: [ main ]  # Перезапуск при пуше в main (опционально)
+
+# Отменяем предыдущий запуск, если стартовал новый — чтобы не было двух ботов одновременно
+concurrency:
+  group: telegram-bot
+  cancel-in-progress: true
+
+jobs:
+  run-bot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355  # ~5ч 55хв, GitHub лимит — 360 (6 годин)
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run bot
+        env:
+          API_TOKEN: ${{ secrets.API_TOKEN }}
+          GOOGLE_CREDS: ${{ secrets.GOOGLE_CREDS }}
+          SHEET_NAME: ${{ secrets.SHEET_NAME }}
+          # Бот сам завершиться через 4 години 50 хвилин,
+          # потім cron підхопить наступний запуск
+          RUN_DURATION_SECONDS: 17400
+        run: python bot.py
