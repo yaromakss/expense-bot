@@ -10,7 +10,7 @@ from aiogram import Bot, Dispatcher, types
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import KeyboardButton, ReplyKeyboardRemove
+from aiogram.types import KeyboardButton, ReplyKeyboardMarkup, ReplyKeyboardRemove
 from aiogram.utils.keyboard import ReplyKeyboardBuilder
 
 # --- НАЛАШТУВАННЯ ---
@@ -31,13 +31,39 @@ if not google_creds_json:
 scope = ["https://spreadsheets.google.com/feeds", "https://www.googleapis.com/auth/drive"]
 creds_dict = json.loads(google_creds_json)
 
+# Назви місяців українською
+UA_MONTHS = {
+    1: "Січень", 2: "Лютий", 3: "Березень", 4: "Квітень",
+    5: "Травень", 6: "Червень", 7: "Липень", 8: "Серпень",
+    9: "Вересень", 10: "Жовтень", 11: "Листопад", 12: "Грудень"
+}
+
+
+def get_month_sheet_name(dt: datetime.datetime) -> str:
+    """Повертає назву листа у форматі 'Травень 2026'."""
+    return f"{UA_MONTHS[dt.month]} {dt.year}"
+
 
 def get_sheet():
-    """Створює нове підключення до Google Sheets. Викликаємо при кожному запису,
-    щоб не тримати протухле з'єднання при довгій роботі."""
+    """Отримує або створює лист для поточного місяця.
+    Назва листа: 'Травень 2026', 'Червень 2026' і т.д."""
     creds = ServiceAccountCredentials.from_json_keyfile_dict(creds_dict, scope)
     client = gspread.authorize(creds)
-    return client.open(SHEET_NAME).sheet1
+    spreadsheet = client.open(SHEET_NAME)
+
+    sheet_name = get_month_sheet_name(datetime.datetime.now())
+    existing_sheets = [ws.title for ws in spreadsheet.worksheets()]
+
+    if sheet_name not in existing_sheets:
+        # Створюємо новий лист для цього місяця
+        worksheet = spreadsheet.add_worksheet(title=sheet_name, rows=1000, cols=10)
+        # Додаємо заголовки
+        worksheet.append_row(["Дата", "Користувач", "Сума", "Категорія", "Коментар"])
+        logging.info(f"Створено новий лист: {sheet_name}")
+    else:
+        worksheet = spreadsheet.worksheet(sheet_name)
+
+    return worksheet
 
 
 dp = Dispatcher()
@@ -50,10 +76,11 @@ class Expense(StatesGroup):
 
 
 categories = [
-    "🛒 Продукти", "🏠 Дім", "🚗 Авто", "☕️ Ресторани",
-    "🐾 Тварини", "🧼 Побутові речі", "👩‍💻 Особисті Саша",
+    "🛒 Їжа", "🏠 Дім", "🚌 Транспорт", "🎉 Тусіці",
+    "🐾 Тварини", "👗 Одяг", "👩‍💻 Особисті Саша",
     "👨‍💻 Особисті Льоша", "🎨 Хобі", "✈️ Подорожі",
-    "💼 Бізнес", "💳 Борги", "📈 Інвестиції", "🎁 Інше"
+    "💼 Бізнес", "💳 Борги", "📈 Інвестиції",
+    "💊 Медицина", "🏋️ Спорт", "🎁 Інше"
 ]
 
 builder = ReplyKeyboardBuilder()
@@ -61,6 +88,12 @@ for cat in categories:
     builder.add(KeyboardButton(text=cat))
 builder.adjust(2)
 kb_categories = builder.as_markup(resize_keyboard=True, one_time_keyboard=True)
+
+# Кнопка "Старт" — постійна клавіатура для початку нового запису
+kb_start = ReplyKeyboardMarkup(
+    keyboard=[[KeyboardButton(text="➕ Додати витрату")]],
+    resize_keyboard=True
+)
 
 
 # --- ДОПОМІЖНА ФУНКЦІЯ ЗАПИСУ ---
@@ -70,7 +103,7 @@ async def save_expense(message: types.Message, state: FSMContext, amount: str, c
 
     try:
         logging.info(f"Запис: {date} | {user_name} | {amount} | {category} | {comment}")
-        # Свіже підключення для кожного запису
+        # Свіже підключення для кожного запису, з автосозданием листа місяця
         sheet = await asyncio.to_thread(get_sheet)
         await asyncio.to_thread(sheet.append_row, [date, user_name, amount, category, comment])
         logging.info("УСПІХ! Рядок додано.")
@@ -85,8 +118,8 @@ async def save_expense(message: types.Message, state: FSMContext, amount: str, c
         await message.answer(f"❌ Помилка Google Sheets: {e}", reply_markup=ReplyKeyboardRemove())
 
     await state.clear()
-    await message.answer("Чекаю на нову суму (можна з текстом, наприклад: 150 кава)...")
-    await state.set_state(Expense.amount)
+    # Показуємо кнопку "Додати витрату" після запису
+    await message.answer("Готово! Натисни кнопку або введи нову суму:", reply_markup=kb_start)
 
 
 # --- ЛОГІКА БОТА ---
@@ -94,10 +127,19 @@ async def save_expense(message: types.Message, state: FSMContext, amount: str, c
 async def start(message: types.Message, state: FSMContext):
     await state.clear()
     await message.answer(
+        "👋 Привіт! Я бот для обліку витрат.\n"
+        "Натисни кнопку або введи суму вручну (наприклад: 200 таксі):",
+        reply_markup=kb_start
+    )
+
+
+@dp.message(lambda m: m.text == "➕ Додати витрату")
+async def handle_start_button(message: types.Message, state: FSMContext):
+    await state.set_state(Expense.amount)
+    await message.answer(
         "Введіть суму витрати (можна з коментарем, наприклад: 200 таксі):",
         reply_markup=ReplyKeyboardRemove()
     )
-    await state.set_state(Expense.amount)
 
 
 @dp.message(Expense.amount)
