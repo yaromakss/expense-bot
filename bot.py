@@ -6,16 +6,23 @@ import os
 import gspread
 from oauth2client.service_account import ServiceAccountCredentials
 
-from aiogram import Bot, Dispatcher, types
+from aiogram import Bot, Dispatcher, types, F
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import KeyboardButton, ReplyKeyboardMarkup, ReplyKeyboardRemove
+from aiogram.types import KeyboardButton, ReplyKeyboardRemove
 from aiogram.utils.keyboard import ReplyKeyboardBuilder
 
 # --- НАЛАШТУВАННЯ ---
 API_TOKEN = os.getenv('API_TOKEN')
 SHEET_NAME = os.getenv('SHEET_NAME', 'Budget')
+
+# Список дозволених user_id через кому, наприклад: "123456789,987654321"
+# Свій id можна дізнатися через @userinfobot у Telegram.
+ALLOWED_USERS_RAW = os.getenv('ALLOWED_USERS', '')
+ALLOWED_USERS = {
+    int(uid.strip()) for uid in ALLOWED_USERS_RAW.split(',') if uid.strip().isdigit()
+}
 
 # Час роботи перед автоматичним завершенням (у секундах).
 # GitHub Actions вбиває job через 6 годин (21600с), завершуємось раніше.
@@ -23,6 +30,12 @@ RUN_DURATION_SECONDS = int(os.getenv('RUN_DURATION_SECONDS', 5 * 3600 + 50 * 60)
 
 if not API_TOKEN:
     raise ValueError("API_TOKEN не задан! Проверь GitHub Secrets.")
+
+if not ALLOWED_USERS:
+    raise ValueError(
+        "ALLOWED_USERS не задан або порожній! "
+        "Додай у GitHub Secrets рядок виду '123456789,987654321' зі своїми Telegram ID."
+    )
 
 google_creds_json = os.getenv('GOOGLE_CREDS')
 if not google_creds_json:
@@ -32,36 +45,30 @@ scope = ["https://spreadsheets.google.com/feeds", "https://www.googleapis.com/au
 creds_dict = json.loads(google_creds_json)
 
 # Назви місяців українською
-UA_MONTHS = {
+MONTHS_UA = {
     1: "Січень", 2: "Лютий", 3: "Березень", 4: "Квітень",
     5: "Травень", 6: "Червень", 7: "Липень", 8: "Серпень",
     9: "Вересень", 10: "Жовтень", 11: "Листопад", 12: "Грудень"
 }
 
 
-def get_month_sheet_name(dt: datetime.datetime) -> str:
-    """Повертає назву листа у форматі 'Травень 2026'."""
-    return f"{UA_MONTHS[dt.month]} {dt.year}"
+def get_sheet_for_current_month():
+    """Повертає лист із назвою поточного місяця та року (наприклад, "Травень 2026").
+    Якщо такого листа немає — створює його автоматично."""
+    now = datetime.datetime.now()
+    sheet_title = f"{MONTHS_UA[now.month]} {now.year}"
 
-
-def get_sheet():
-    """Отримує або створює лист для поточного місяця.
-    Назва листа: 'Травень 2026', 'Червень 2026' і т.д."""
     creds = ServiceAccountCredentials.from_json_keyfile_dict(creds_dict, scope)
     client = gspread.authorize(creds)
     spreadsheet = client.open(SHEET_NAME)
 
-    sheet_name = get_month_sheet_name(datetime.datetime.now())
-    existing_sheets = [ws.title for ws in spreadsheet.worksheets()]
-
-    if sheet_name not in existing_sheets:
-        # Створюємо новий лист для цього місяця
-        worksheet = spreadsheet.add_worksheet(title=sheet_name, rows=1000, cols=10)
-        # Додаємо заголовки
+    existing_titles = [ws.title for ws in spreadsheet.worksheets()]
+    if sheet_title not in existing_titles:
+        logging.info(f"Створюю новий лист: {sheet_title}")
+        worksheet = spreadsheet.add_worksheet(title=sheet_title, rows=1000, cols=10)
         worksheet.append_row(["Дата", "Користувач", "Сума", "Категорія", "Коментар"])
-        logging.info(f"Створено новий лист: {sheet_name}")
     else:
-        worksheet = spreadsheet.worksheet(sheet_name)
+        worksheet = spreadsheet.worksheet(sheet_title)
 
     return worksheet
 
@@ -79,8 +86,8 @@ categories = [
     "🛒 Їжа", "🏠 Дім", "🚌 Транспорт", "🎉 Тусіці",
     "🐾 Тварини", "👗 Одяг", "👩‍💻 Особисті Саша",
     "👨‍💻 Особисті Льоша", "🎨 Хобі", "✈️ Подорожі",
-    "💼 Бізнес", "💳 Борги", "📈 Інвестиції",
-    "💊 Медицина", "🏋️ Спорт", "🎁 Інше"
+    "💊 Медицина", "🏋️ Спорт", "💼 Бізнес", "💳 Борги",
+    "📈 Інвестиції", "🎁 Інше"
 ]
 
 builder = ReplyKeyboardBuilder()
@@ -89,11 +96,15 @@ for cat in categories:
 builder.adjust(2)
 kb_categories = builder.as_markup(resize_keyboard=True, one_time_keyboard=True)
 
-# Кнопка "Старт" — постійна клавіатура для початку нового запису
-kb_start = ReplyKeyboardMarkup(
-    keyboard=[[KeyboardButton(text="➕ Додати витрату")]],
-    resize_keyboard=True
-)
+
+# --- ФІЛЬТР ДОСТУПУ ---
+# Ігноруємо повідомлення від не-білого списку — захист від сторонніх
+@dp.message(~F.from_user.id.in_(ALLOWED_USERS))
+async def reject_strangers(message: types.Message):
+    logging.warning(
+        f"Відхилено: {message.from_user.id} ({message.from_user.full_name})"
+    )
+    # мовчки ігноруємо, щоб не палити бота
 
 
 # --- ДОПОМІЖНА ФУНКЦІЯ ЗАПИСУ ---
@@ -103,8 +114,7 @@ async def save_expense(message: types.Message, state: FSMContext, amount: str, c
 
     try:
         logging.info(f"Запис: {date} | {user_name} | {amount} | {category} | {comment}")
-        # Свіже підключення для кожного запису, з автосозданием листа місяця
-        sheet = await asyncio.to_thread(get_sheet)
+        sheet = await asyncio.to_thread(get_sheet_for_current_month)
         await asyncio.to_thread(sheet.append_row, [date, user_name, amount, category, comment])
         logging.info("УСПІХ! Рядок додано.")
 
@@ -118,28 +128,19 @@ async def save_expense(message: types.Message, state: FSMContext, amount: str, c
         await message.answer(f"❌ Помилка Google Sheets: {e}", reply_markup=ReplyKeyboardRemove())
 
     await state.clear()
-    # Показуємо кнопку "Додати витрату" після запису
-    await message.answer("Готово! Натисни кнопку або введи нову суму:", reply_markup=kb_start)
+    await message.answer("Чекаю на нову суму (можна з текстом, наприклад: 150 кава)...")
+    await state.set_state(Expense.amount)
 
 
 # --- ЛОГІКА БОТА ---
 @dp.message(Command("start", "cancel"))
-async def start(message: types.Message, state: FSMContext):
+async def cmd_start(message: types.Message, state: FSMContext):
     await state.clear()
-    await message.answer(
-        "👋 Привіт! Я бот для обліку витрат.\n"
-        "Натисни кнопку або введи суму вручну (наприклад: 200 таксі):",
-        reply_markup=kb_start
-    )
-
-
-@dp.message(lambda m: m.text == "➕ Додати витрату")
-async def handle_start_button(message: types.Message, state: FSMContext):
-    await state.set_state(Expense.amount)
     await message.answer(
         "Введіть суму витрати (можна з коментарем, наприклад: 200 таксі):",
         reply_markup=ReplyKeyboardRemove()
     )
+    await state.set_state(Expense.amount)
 
 
 @dp.message(Expense.amount)
@@ -187,7 +188,27 @@ async def process_comment(message: types.Message, state: FSMContext):
     await save_expense(message, state, user_data['amount'], user_data['category'], comment)
 
 
-async def shutdown_after_timeout(bot: Bot):
+# --- ВІДНОВЛЕННЯ СТАНУ ПРИ СТАРТІ ---
+async def restore_users_state(bot: Bot, dispatcher: Dispatcher):
+    """Тихо виставляє всім дозволеним користувачам стан очікування суми —
+    як ніби вони щойно натиснули /start. Жодних повідомлень не шлемо,
+    щоб не спамити при кожному рестарті по cron."""
+    from aiogram.fsm.storage.base import StorageKey
+    storage = dispatcher.storage
+    bot_info = await bot.get_me()
+
+    for user_id in ALLOWED_USERS:
+        try:
+            key = StorageKey(bot_id=bot_info.id, chat_id=user_id, user_id=user_id)
+            ctx = FSMContext(storage=storage, key=key)
+            await ctx.clear()
+            await ctx.set_state(Expense.amount)
+            logging.info(f"Стан відновлено для користувача {user_id}")
+        except Exception as e:
+            logging.warning(f"Не вдалося відновити стан для {user_id}: {e}")
+
+
+async def shutdown_after_timeout():
     """Чекаємо RUN_DURATION_SECONDS і коректно зупиняємо polling."""
     await asyncio.sleep(RUN_DURATION_SECONDS)
     logging.info(f"Час вийшов ({RUN_DURATION_SECONDS}с). Зупиняю polling...")
@@ -196,10 +217,16 @@ async def shutdown_after_timeout(bot: Bot):
 
 async def main():
     bot = Bot(token=API_TOKEN)
-    logging.info(f"Бот запущений. Працюватиме {RUN_DURATION_SECONDS} секунд.")
+    logging.info(
+        f"Бот запущений. Дозволені користувачі: {ALLOWED_USERS}. "
+        f"Працюватиме {RUN_DURATION_SECONDS} секунд."
+    )
+
+    # Тихо відновлюємо стан для всіх дозволених юзерів (без сповіщень)
+    await restore_users_state(bot, dp)
 
     # Запускаємо таймер автозавершення паралельно з polling
-    timeout_task = asyncio.create_task(shutdown_after_timeout(bot))
+    timeout_task = asyncio.create_task(shutdown_after_timeout())
 
     try:
         await dp.start_polling(bot, handle_signals=False)
