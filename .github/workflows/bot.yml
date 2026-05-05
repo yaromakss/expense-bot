@@ -40,6 +40,7 @@ jobs:
           API_TOKEN: ${{ secrets.API_TOKEN }}
           GOOGLE_CREDS: ${{ secrets.GOOGLE_CREDS }}
           SHEET_NAME: ${{ secrets.SHEET_NAME }}
+          ALLOWED_USERS: ${{ secrets.ALLOWED_USERS }}
           # Бот сам завершиться через 4 години 50 хвилин,
           # потім cron підхопить наступний запуск
           RUN_DURATION_SECONDS: 17400
